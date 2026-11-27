@@ -16,6 +16,8 @@
         # 合併進既有檔：先移除這兩館舊資料，再寫入新資料（會先備份 .bak）
     python kh_art_cinema_scraper.py --from 2026-09-17 --to 2026-09-30
     python kh_art_cinema_scraper.py --no-detail           # 不抓電影內頁（沒有片長）
+    python kh_art_cinema_scraper.py --kfa-months 202612 202701
+        # 指定 KFA 月份（預設：當月；每月 26 號起自動加上下個月）
 """
 from __future__ import annotations
 
@@ -43,12 +45,14 @@ TZ = timezone(timedelta(hours=8))
 REGION, REGION_ID = "高雄", "a07"
 END_BUFFER_MIN = 12          # showtimes.json 的 end_estimated = start + 片長 + 12 分
 MIDNIGHT_CUTOFF_HOUR = 5     # 05:00 前的場次視為隔日（與原始檔一致）
+KFA_NEXT_MONTH_FROM_DAY = 26 # 每月 26 號起下個月場次已公布，一併抓（設 1 = 每次都抓下個月）
 
 SITES = {
     "kfa": {
         "cinema": "高雄市電影館",
         "theater_id": "t07726",
         "url": "https://kfa.kcg.gov.tw/tw/calendar",
+        "month_url": "https://kfa.kcg.gov.tw/tw/calendar/{ym}",   # ym = YYYYMM
         "link_position": "before",   # 連結在場次資訊「前面」
     },
     "nwac": {
@@ -345,16 +349,62 @@ def build_record(site_key: str, d: date, info: dict, runtime: int | None) -> dic
     }
 
 
+# ─────────────────────── KFA 月份 ───────────────────────
+# /tw/calendar 只顯示「當月 + 跨月初那一週」，下個月要用 /tw/calendar/YYYYMM 才看得到。
+def add_months(d: date, n: int) -> date:
+    y, m = divmod(d.year * 12 + d.month - 1 + n, 12)
+    return date(y, m + 1, 1)
+
+
+def yyyymm(s: str) -> date:
+    try:
+        return datetime.strptime(s, "%Y%m").date()
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"月份格式須為 YYYYMM：{s}")
+
+
+def kfa_months(today: date, explicit: Iterable[date] = ()) -> list[date]:
+    """要抓的 KFA 月份：預設當月；KFA_NEXT_MONTH_FROM_DAY 號起加上下個月。"""
+    explicit = list(explicit)
+    if explicit:
+        return explicit
+    first = today.replace(day=1)
+    months = [first]
+    if today.day >= KFA_NEXT_MONTH_FROM_DAY:
+        months.append(add_months(first, 1))
+    return months
+
+
 # ─────────────────────── 主流程 ───────────────────────
 def scrape_site(session, site_key: str, *, today: date, with_detail: bool,
                 include_placeholders: bool, delay: float,
-                extra_urls: Iterable[str] = ()) -> list[dict]:
+                extra_urls: Iterable[str] = (),
+                months: Iterable[date] = ()) -> list[dict]:
     site = SITES[site_key]
-    urls = [site["url"], *extra_urls]
+    months = list(months)
+
+    # (網址, 日期錨點)；指定月份的頁面用該月 1 號當錨點
+    if site.get("month_url") and months:
+        pages = [(site["month_url"].format(ym=f"{m:%Y%m}"), m) for m in months]
+    else:
+        pages = [(site["url"], today)]
+    pages += [(u, today) for u in extra_urls]
+
     raw: list[tuple[date, dict]] = []
-    for url in urls:
-        tokens = tokenize(fetch_html(session, url, delay), url)
-        raw.extend(parse_page(tokens, site["link_position"], today))
+    errors: list[Exception] = []
+    for url, anchor in pages:
+        try:
+            tokens = tokenize(fetch_html(session, url, delay), url)
+        except requests.RequestException as e:
+            # 下個月頁面還沒開時，不要拖累當月資料
+            log.warning("%s 抓取失敗，略過：%s", url, e)
+            errors.append(e)
+            continue
+        found = parse_page(tokens, site["link_position"], anchor)
+        log.info("%s → %d 筆", url, len(found))
+        raw.extend(found)
+    if errors and len(errors) == len(pages):
+        raise errors[-1]
 
     cache: dict[str, int | None] = {}
     records, seen = [], set()
@@ -362,8 +412,10 @@ def scrape_site(session, site_key: str, *, today: date, with_detail: bool,
         # NWAC 影展以 00:00 佔位（非真實場次），預設略過
         if info["hh"] == 0 and info["mm"] == 0 and not include_placeholders:
             continue
-        key = (d, info["hh"], info["mm"], info["url"], info["hall"])
-        if key in seen:          # NWAC 頁面同月份會重複輸出兩次
+        # KFA 相鄰兩個月的頁面會重疊一週、NWAC 同月份會重複輸出兩次；
+        # 同一部片跨月時內頁網址可能不同，所以用片名而不是網址去重
+        key = (d, info["hh"], info["mm"], info["hall"], info["title"])
+        if key in seen:
             continue
         seen.add(key)
         runtime = fetch_runtime(session, info["url"], cache, delay) if with_detail else None
@@ -405,8 +457,10 @@ def main(argv=None) -> int:
     ap.add_argument("--no-detail", action="store_true", help="不抓電影內頁（片長為 null）")
     ap.add_argument("--include-placeholders", action="store_true",
                     help="保留 00:00 的佔位場次（如影展期間）")
+    ap.add_argument("--kfa-months", nargs="+", type=yyyymm, default=[], metavar="YYYYMM",
+                    help=f"指定要抓的 KFA 月份（預設：當月；{KFA_NEXT_MONTH_FROM_DAY} 號起加下個月）")
     ap.add_argument("--kfa-extra-url", action="append", default=[],
-                    help="額外的 KFA 月曆網址（例如下個月的頁面），可重複")
+                    help="額外的 KFA 月曆網址，可重複")
     ap.add_argument("--delay", type=float, default=0.5, help="每次請求間隔秒數")
     ap.add_argument("--indent", type=int, default=2)
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -426,6 +480,7 @@ def main(argv=None) -> int:
                 session, k, today=today, with_detail=not a.no_detail,
                 include_placeholders=a.include_placeholders, delay=a.delay,
                 extra_urls=a.kfa_extra_url if k == "kfa" else (),
+                months=kfa_months(today, a.kfa_months) if k == "kfa" else (),
             )
         except requests.RequestException as e:
             log.error("%s 抓取失敗：%s", SITES[k]["cinema"], e)
